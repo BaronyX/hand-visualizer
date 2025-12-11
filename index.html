@@ -1,0 +1,205 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <title>Hand Gesture Generative Pattern</title>
+  <style>
+    body, html {
+      margin: 0;
+      padding: 0;
+      overflow: hidden;
+      background: #000;
+      touch-action: none;
+    }
+    video {
+      position: fixed;
+      top: 0;
+      left: 0;
+      width: 0;
+      height: 0;
+      opacity: 0;
+      pointer-events: none;
+    }
+  </style>
+</head>
+<body>
+  <video id="camera" playsinline></video>
+
+  <!-- p5.js -->
+  <script src="https://cdnjs.cloudflare.com/ajax/libs/p5.js/1.9.2/p5.min.js"></script>
+
+  <!-- MediaPipe Tasks Vision (Hands) -->
+  <script type="module">
+    import {
+      FilesetResolver,
+      HandLandmarker
+    } from "https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@latest";
+
+    const videoEl = document.getElementById("camera");
+
+    let handLandmarker = null;
+    let lastHand = null; // store last hand landmarks
+    let running = false;
+
+    async function initCamera() {
+      const stream = await navigator.mediaDevices.getUserMedia({
+        video: {
+          facingMode: "user" // front camera
+        },
+        audio: false
+      });
+      videoEl.srcObject = stream;
+      return new Promise((resolve) => {
+        videoEl.onloadedmetadata = () => {
+          videoEl.play();
+          resolve();
+        };
+      });
+    }
+
+    async function initHandLandmarker() {
+      const vision = await FilesetResolver.forVisionTasks(
+        "https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@latest/wasm"
+      );
+
+      handLandmarker = await HandLandmarker.createFromOptions(vision, {
+        baseOptions: {
+          modelAssetPath:
+            "https://storage.googleapis.com/mediapipe-models/hand_landmarker/hand_landmarker/float16/1/hand_landmarker.task"
+        },
+        numHands: 1,
+        runningMode: "VIDEO"
+      });
+    }
+
+    async function setupHandTracking() {
+      await initCamera();
+      await initHandLandmarker();
+      running = true;
+      videoLoop();
+    }
+
+    let lastVideoTime = -1;
+
+    async function videoLoop() {
+      if (!running) return;
+
+      const nowInMs = performance.now();
+      const videoTime = videoEl.currentTime;
+
+      if (videoTime === lastVideoTime) {
+        requestAnimationFrame(videoLoop);
+        return;
+      }
+      lastVideoTime = videoTime;
+
+      const result = await handLandmarker.detectForVideo(videoEl, nowInMs);
+      if (result.landmarks && result.landmarks.length > 0) {
+        lastHand = result.landmarks[0]; // array of 21 points
+      } else {
+        lastHand = null;
+      }
+
+      requestAnimationFrame(videoLoop);
+    }
+
+    // Hand feature helpers
+    function computeHandFeatures(hand) {
+      if (!hand || hand.length < 21) {
+        return null;
+      }
+      // average center
+      let cx = 0;
+      let cy = 0;
+      hand.forEach(pt => {
+        cx += pt.x;
+        cy += pt.y;
+      });
+      cx /= hand.length;
+      cy /= hand.length;
+
+      // thumb tip (4) and index tip (8) for pinch distance
+      const thumb = hand[4];
+      const index = hand[8];
+      const dx = thumb.x - index.x;
+      const dy = thumb.y - index.y;
+      const pinch = Math.sqrt(dx * dx + dy * dy); // 0 ~ maybe 0.5
+
+      return {
+        x: cx,
+        y: cy,
+        pinch
+      };
+    }
+
+    // p5 sketch
+    let sketch = (p) => {
+      let t = 0;
+
+      p.setup = () => {
+        p.createCanvas(p.windowWidth, p.windowHeight);
+        p.colorMode(p.HSB, 360, 100, 100, 100);
+        p.background(0);
+      };
+
+      p.windowResized = () => {
+        p.resizeCanvas(p.windowWidth, p.windowHeight);
+      };
+
+      p.draw = () => {
+        p.background(0, 0, 0, 10); // slight trails
+
+        let features = computeHandFeatures(lastHand);
+        if (!features) {
+          // No hand: slow dark pulsing
+          t += 0.01;
+          p.noStroke();
+          p.fill(200, 50, 50, 30);
+          let r = 50 + 30 * Math.sin(t);
+          p.ellipse(p.width / 2, p.height / 2, r * 2, r * 2);
+          return;
+        }
+
+        const xNorm = 1 - features.x; // flip horizontally (like mirror)
+        const yNorm = features.y;
+        const pinch = features.pinch;
+
+        // Map values
+        const hue = p.map(xNorm, 0, 1, 0, 360);
+        const radius = p.map(yNorm, 0, 1, p.height * 0.1, p.height * 0.4);
+        const speed = p.map(pinch, 0.02, 0.3, 0.01, 0.2, true); // clamp
+
+        t += speed;
+
+        const cx = p.lerp(p.width * 0.2, p.width * 0.8, xNorm);
+        const cy = p.lerp(p.height * 0.2, p.height * 0.8, yNorm);
+
+        // Draw multiple orbiting circles
+        p.noFill();
+        p.strokeWeight(2);
+        for (let i = 0; i < 20; i++) {
+          const angle = t * 2 + (i * p.TWO_PI) / 20;
+          const r = radius * (0.3 + 0.7 * (i / 20));
+          const x = cx + r * Math.cos(angle);
+          const y = cy + r * Math.sin(angle);
+
+          const sat = p.map(i, 0, 19, 40, 100);
+          const bright = 80;
+          const alpha = p.map(i, 0, 19, 20, 80);
+
+          p.stroke(hue, sat, bright, alpha);
+          p.ellipse(x, y, r * 0.2, r * 0.2);
+        }
+      };
+    };
+
+    new p5(sketch);
+
+    // Start everything
+    setupHandTracking().catch(err => {
+      console.error(err);
+      alert("Camera or hand tracking failed: " + err.message);
+    });
+  </script>
+</body>
+</html>
